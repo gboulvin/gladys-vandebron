@@ -1,93 +1,63 @@
-import { test } from 'node:test';
+import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { createFakeGladys } from '@gladysassistant/integration-sdk/testing';
-import { DEVICE_BLUEPRINTS } from '../src/devices/index.js';
-import { MOTION_DETECTED_TRIGGER, motionSensor } from '../src/devices/motionSensor.js';
 import { SCENE_ACTIONS } from '../src/scenes.js';
+import { PRICE_BELOW_THRESHOLD_TRIGGER, resetThresholdState } from '../src/devices/electricity.js';
+import { consumerPrice, resetPriceCache } from '../src/prices.js';
 import { normalizeConfig } from '../src/config.js';
+import { energyZeroBody, fakeFetch } from './helpers.js';
 
 const manifest = JSON.parse(
   await readFile(new URL('../gladys-assistant-integration.json', import.meta.url), 'utf8'),
 );
 const config = normalizeConfig();
+const declared = (list, key) => manifest[list].find((e) => e.key === key);
 
-const declarationOf = (list, key) => manifest[list].find((entry) => entry.key === key);
-const keysOf = (list) => (list ?? []).map((entry) => entry.key);
-const deviceIdOf = (gladys, key) =>
-  DEVICE_BLUEPRINTS.find((bp) => bp.key === key).deviceExternalId(gladys);
-
-// Let the async interval callback run to completion.
-const flush = () => new Promise((resolve) => setImmediate(resolve));
-
-test('the motion sensor fires one motion_detected event per detection, none on the clear', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
-  const gladys = createFakeGladys();
-  const stopPush = motionSensor.startPush(gladys, config);
-  try {
-    t.mock.timers.tick(60_000);
-    await flush();
-    assert.equal(gladys.fake.sceneEvents.length, 1, 'one detection, one event');
-    assert.equal(gladys.fake.sceneEvents[0].key, MOTION_DETECTED_TRIGGER);
-    assert.equal(gladys.fake.states.at(-1).state, 1, 'the state is still published');
-
-    t.mock.timers.tick(10_000);
-    await flush();
-    assert.equal(gladys.fake.states.at(-1).state, 0, 'the detection is cleared');
-    assert.equal(gladys.fake.sceneEvents.length, 1, 'the clear fires no event');
-  } finally {
-    stopPush();
-  }
+beforeEach(() => {
+  resetPriceCache();
+  resetThresholdState();
 });
 
-test('motion_detected data only carries keys the trigger declares', async (t) => {
-  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+function mockPrices(t) {
+  const hour = Math.floor(Date.now() / 3_600_000) * 3_600_000;
+  // Hour +2 is the cheapest of the window.
+  const market = (i) => (i === 2 ? 0.01 : 0.1);
+  t.mock.method(globalThis, 'fetch', fakeFetch(energyZeroBody(hour, 30, market)));
+}
+
+test('get_price returns the declared outputs', async (t) => {
+  mockPrices(t);
   const gladys = createFakeGladys();
-  const stopPush = motionSensor.startPush(gladys, config);
-  try {
-    t.mock.timers.tick(60_000);
-    await flush();
-  } finally {
-    stopPush();
-  }
-  const [{ data }] = gladys.fake.sceneEvents;
-  const trigger = declarationOf('scene_triggers', MOTION_DETECTED_TRIGGER);
-  // The core keeps the `fields` keys (filters) and the `variables` keys
-  // (exposed to the scene): any other key would be silently dropped.
-  const declared = [...keysOf(trigger.fields), ...keysOf(trigger.variables)];
-  for (const [key, value] of Object.entries(data)) {
-    assert.ok(declared.includes(key), `data.${key} is not declared, the core would drop it`);
-    assert.ok(value === null || typeof value !== 'object', `data.${key} must be a primitive`);
-  }
-  // A `"source": "devices"` filter stores a device external_id.
-  assert.equal(data.device, deviceIdOf(gladys, 'motion-sensor'));
-  const targets = trigger.fields.find((field) => field.key === 'target').options;
-  assert.ok(
-    targets.some((option) => option.value === data.target),
-    `data.target "${data.target}" must be one of the filter options`,
-  );
+  const now = await SCENE_ACTIONS.get_price(gladys, { fields: {}, config });
+  assert.equal(now.price, consumerPrice(0.1, config));
+  assert.equal(now.is_cheapest, false);
+  const later = await SCENE_ACTIONS.get_price(gladys, { fields: { hours_ahead: 2 }, config });
+  assert.equal(later.price, consumerPrice(0.01, config));
+  assert.equal(later.is_cheapest, true);
+  const keys = declared('scene_actions', 'get_price').outputs.map((o) => o.key);
+  for (const key of Object.keys(now)) assert.ok(keys.includes(key), `output ${key}`);
 });
 
-test('identify_device signals the chosen device and returns the declared outputs', async () => {
+test('refresh_prices publishes the states and returns the current price', async (t) => {
+  mockPrices(t);
   const gladys = createFakeGladys();
-  const outputs = await SCENE_ACTIONS.identify_device(gladys, {
-    fields: { device: deviceIdOf(gladys, 'light') },
-    config,
-  });
-  assert.deepEqual(outputs, { signalled: true });
-  const declared = keysOf(declarationOf('scene_actions', 'identify_device').outputs);
-  for (const key of Object.keys(outputs)) {
-    assert.ok(declared.includes(key), `output "${key}" is not declared, the core would drop it`);
-  }
+  const out = await SCENE_ACTIONS.refresh_prices(gladys, { fields: {}, config });
+  assert.equal(out.current_price, consumerPrice(0.1, config));
+  assert.ok(gladys.fake.states.length >= 2);
 });
 
-test('identify_device reports a device that cannot signal itself through its output', async () => {
-  // Not a failure: a scene action is never a condition, the scene author
-  // gates the following actions on the output instead.
+test('price_below_threshold data only carries declared keys', async (t) => {
+  mockPrices(t);
   const gladys = createFakeGladys();
-  const outputs = await SCENE_ACTIONS.identify_device(gladys, {
-    fields: { device: deviceIdOf(gladys, 'weather-station') },
-    config,
-  });
-  assert.deepEqual(outputs, { signalled: false });
+  const cfg = normalizeConfig({ threshold: 0.2 });
+  // First read above, then below: the crossing fires the event.
+  const { publishSummary } = await import('../src/devices/electricity.js');
+  await publishSummary(gladys, { current: 0.5, next: null, average: null }, cfg);
+  await publishSummary(gladys, { current: 0.1, next: null, average: null }, cfg);
+  const [event] = gladys.fake.sceneEvents;
+  assert.equal(event.key, PRICE_BELOW_THRESHOLD_TRIGGER);
+  const trigger = declared('scene_triggers', PRICE_BELOW_THRESHOLD_TRIGGER);
+  const keys = [...trigger.fields, ...trigger.variables].map((e) => e.key);
+  for (const key of Object.keys(event.data)) assert.ok(keys.includes(key), `data.${key}`);
 });
