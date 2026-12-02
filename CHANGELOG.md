@@ -13,5 +13,12 @@ the notes of the version's GitHub Release.
 ### Added
 
 - First version of the Vandebron integration, created from the Gladys JavaScript template.
+- Dynamic electricity contract: current, next hour and 24 h average prices (market price from EnergyZero plus your markup, energy tax and VAT).
+- `price_below_threshold` scene trigger, `get_price` and `refresh_prices` scene actions, `prices` dashboard widget, `test_prices` configuration action.
+- Manifest texts and documentation in English, French, German and Spanish; Netherlands only (`countries`), cloud transport.
+
+### Removed
+
+- The template demo devices, weather driver and their tests.
 
 [Unreleased]: https://github.com/gboulvin/gladys-vandebron/commits/main
